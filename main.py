@@ -393,28 +393,38 @@ class BetterChatPlugin(Star):
         except Exception:  # noqa: BLE001
             return False
 
-    def _inherit_interrupted_turn(self, umo: str) -> None:
-        """把被打断那一轮已结算的内容接管回当前窗口。
+    def _supersede_private_turn(
+        self, umo: str, previous: AstrMessageEvent, current: AstrMessageEvent
+    ) -> None:
+        """Transfer an unfinished turn once, before requesting native cancellation."""
+        if (
+            previous is current
+            or previous.get_extra(EXTRA_STALE, False)
+            or previous.get_extra(EXTRA_REPLIED, False)
+            or not self._is_generating(previous)
+        ):
+            return
 
-        没有这一步，用户前面说的话就白说了 —— 实测：
-        「贴贴」「suki」合并后开始生成，被打断时那批内容已经离开窗口，
-        新一轮只剩「有点笨笨的」一条，Bot 完全不知道前面聊了什么。
-        """
-        try:
-            previous = self.merge.take_last_settled(umo)
-        except Exception:  # noqa: BLE001
-            return
-        if previous is None:
-            return
-        text, _count, attachments = previous
-        if not text and not attachments:
-            return
-        parts = [text] if text else []
-        self.merge.seed(umo, parts, attachments)
-        logger.info(
-            f"[BetterChat] 继承被中断的内容（{len(text)} 字符 + "
-            f"{len(attachments)} 个附件）"
+        # No await between invalidating the old output and transferring its input.
+        # A late result hook may now clear in_flight without losing the payload.
+        previous.set_extra(EXTRA_STALE, True)
+        ticket = previous.get_extra(EXTRA_TICKET)
+        carried = (
+            self.merge.take_last_settled(umo, ticket=ticket)
+            if ticket is not None else None
         )
+        if carried is not None:
+            text, count, attachments = carried
+            self.merge.seed(
+                umo, [text] if text else [], attachments, count=count
+            )
+            logger.debug(
+                f"[BetterChat] 打断继承 ticket={ticket} 条数={count} 附件={len(attachments)}"
+            )
+
+        # Older AstrBot registries expose only session-wide graceful cancellation.
+        # Keep its throttle, but never throttle the logical hand-off above.
+        self._interrupt_in_flight(umo, current, previous=previous)
 
     def _interrupt_in_flight(
         self,
@@ -486,7 +496,7 @@ class BetterChatPlugin(Star):
         if is_private:
             settings = self._merge_settings()
             logger.debug(
-                f"[BetterChat] 入站 text={(event.message_str or '')[:40]!r} "
+                f"[BetterChat] 入站 字符={len(event.message_str or '')} "
                 f"components={[str(getattr(getattr(c,'type',None),'value',getattr(c,'type','?'))) for c in (getattr(getattr(event,'message_obj',None),'message',None) or [])]}"
             )
             if not settings.enable:
@@ -495,7 +505,7 @@ class BetterChatPlugin(Star):
                 return
             text = (event.message_str or "").strip()
             if text and settings.should_ignore(text):
-                logger.debug(f"[BetterChat] 指令前缀跳过合并: {text[:20]!r}")
+                logger.debug("[BetterChat] 指令前缀跳过合并")
                 self._register_in_flight(umo, event)
                 return
             # 判断该「打断重来」还是「让 follow_up 并进当前回复」。
@@ -562,61 +572,17 @@ class BetterChatPlugin(Star):
             ``True`` 表示本事件拿到了这一轮（合并文本已写回，应交给原生
             LLM）；``False`` 表示本事件已被更新的一条接管，应静默退出。
         """
+        previous = self.state.in_flight.get(umo)
+        if self._interrupt_enabled() and previous is not None:
+            self._supersede_private_turn(umo, previous, event)
+
         reservation = self.merge.reserve(
             umo, text, attachments=self._text_and_attachments(event)[1]
         )
         logger.debug(
-            f"[BetterChat] 登记 ticket={reservation.ticket} text={text[:30]!r} "
+            f"[BetterChat] 登记 ticket={reservation.ticket} 字符={len(text)} "
             f"quiet={self.merge.settings.base_quiet_seconds}s"
         )
-
-        # 判断上一轮处于哪个阶段，这决定了本次该做什么：
-        #
-        #   * 还在**合并窗口**里（没开始生成）→ 加入它，一起合并
-        #   * 已经**在生成**            → 按配置打断它，重新开始
-        #
-        # 早期版本只看了 in_flight 有没有值，于是把"还在窗口里等"的上一轮
-        # 也当成"正在生成"去打断。结果用户连发两条时，第二条会把第一条
-        # 打断，然后自己成为新的 in_flight，第三条再打断它…… 连锁下去
-        # 就变成了"每条消息各自回复一次"，合并形同虚设。
-        previous = self.state.in_flight.get(umo)
-        self._register_in_flight(umo, event)
-
-        run = self.state.session(umo)
-        previous_ticket = run.latest_ticket
-        run.latest_ticket = reservation.ticket
-
-        if (
-            self._interrupt_enabled()
-            and previous is not None
-            and previous is not event
-            and previous_ticket
-            and previous_ticket != reservation.ticket
-            and self._is_generating(previous)
-        ):
-            # 只做一件事：停掉上一轮。**不再**顺手丢弃窗口、立刻放行本次事件。
-            #
-            # 曾经这里 pop 掉窗口并 `_let_astrbot_handle` 立即返回，理由是
-            # 「用户刚说完新的，期待马上重来」。实测把 Bot 变成了复读机：
-            #
-            #   12:11:58.942  Sticker 😿
-            #   12:11:59.688  打断 4 个生成
-            #   12:12:00.065  打断上一轮，立即开始新回复
-            #   12:12:00.218  LivingMemory 召回 query=Sticker 😿   ← 第 2 轮
-            #   12:12:00.599  打断上一轮，立即开始新回复
-            #   12:12:00.831  LivingMemory 召回 query=好多了       ← 第 3 轮
-            #
-            # 每条排队中的消息都命中这个分支、都立刻生成一次，一口气跑了四轮。
-            #
-            # 现在：停掉上一轮，并把**上一轮已经攒下但被丢弃的内容**接管回来，
-            # 和新消息一起继续等窗口。否则用户前面说的话就白说了：
-            #
-            #   12:23:55.323  合并 2 条（15 字符 + 1 附件）  ← 贴纸 + 和我贴贴
-            #   12:23:55.768  打断
-            #   12:23:56.715  LM 召回 query=有点笨笨的      ← 只剩这一条！
-            self._interrupt_in_flight(umo, event, previous=previous)
-            self._inherit_interrupted_turn(umo)
-            logger.info("[BetterChat] 打断上一轮，本次消息继续走合并窗口")
 
         outcome = await self.merge.wait_for_quiet(
             umo,
@@ -684,6 +650,9 @@ class BetterChatPlugin(Star):
         event.set_extra(EXTRA_REPLIED, True)
 
         if not event.get_extra(EXTRA_STALE, False):
+            ticket = event.get_extra(EXTRA_TICKET)
+            if ticket is not None:
+                self.merge.take_last_settled(umo, ticket=ticket)
             return
         result = event.get_result()
         if result is not None:
@@ -726,25 +695,16 @@ class BetterChatPlugin(Star):
             return
         if not self._interrupt_enabled():
             return
+        settings = self._merge_settings()
+        text = (event.message_str or "").strip()
+        if not settings.enable or (text and settings.should_ignore(text)):
+            return
+        if not text and self._is_plain_text(event):
+            return
         umo = event.unified_msg_origin
         previous = self.state.in_flight.get(umo)
-        if previous is None or previous is event:
-            return
-        if not self._is_generating(previous):
-            return
-        # 上一轮的回复**已经发出去了** → 不要再打断。
-        #
-        # 实测踩过：10:13:56.000 发出回复，10:13:56.354 又有新消息到达，
-        # 我们把已经结束的那一轮当成"还在生成"去打断，结果：
-        #   - 白白中断了正在跑的下一轮
-        #   - 用户看到回复发出后 Bot 又莫名其妙重来一次
-        # 用 replied 标记判断更可靠：on_decorating_result 一旦放行过内容，
-        # 这一轮就结束了，不该再被当作可打断的目标。
-        if previous.get_extra(EXTRA_REPLIED, False):
-            return
-        # 这一轮在被 follow_up 接管之前先停掉它。
-        self._interrupt_in_flight(umo, event, previous=previous)
-        logger.info("[BetterChat] 抢在 follow_up 之前打断上一轮")
+        if previous is not None:
+            self._supersede_private_turn(umo, previous, event)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-1000)
     async def on_group_message(self, event: AstrMessageEvent) -> None:

@@ -629,34 +629,56 @@ class JevClient:
                 f"熔断中（剩余 {self.breaker_remaining():.0f}s）: {self.last_error or ''}"
             )
 
-        timeout = self.config.timeout_seconds
+        started_at = self._clock()
+        expires_at = started_at + self.config.timeout_seconds
         if deadline is not None:
-            remaining = deadline - self._clock()
-            if remaining <= 0:
-                raise JevError("判定超出可用时间窗")
-            timeout = min(timeout, remaining)
+            expires_at = min(expires_at, deadline)
+        if expires_at <= started_at:
+            raise JevError("判定超出可用时间窗")
 
         payload = self._build_payload(state, questions)
         expected = set(questions.keys())
+        request_at: float | None = None
+
+        async def request_with_slot() -> object:
+            nonlocal request_at
+            async with self._semaphore:
+                now = self._clock()
+                remaining = expires_at - now
+                if remaining <= 0:
+                    raise TimeoutError
+                if self._closed:
+                    raise JevError("客户端已关闭")
+                if self.breaker_open:
+                    raise JevError("排队期间熔断已开启")
+                request_at = now
+                return await self._post(payload, remaining)
 
         try:
-            async with self._semaphore:
-                body = await asyncio.wait_for(
-                    self._post(payload, timeout), timeout=timeout
-                )
+            body = await asyncio.wait_for(
+                request_with_slot(), timeout=max(0.0, expires_at - self._clock())
+            )
             answers = self._unwrap(body)
             result = validate_noul_answers(answers.get("answers"), expected)
         except JevError as exc:
-            # 协议/校验错误也计入熔断：说明服务端行为已经不可用。
-            self._record_failure(exc)
+            # Only failures after admitting an actual request affect the breaker.
+            if request_at is not None:
+                self._record_failure(exc)
             raise
         except (asyncio.TimeoutError, TimeoutError) as exc:
-            error = JevError(f"判定超时（{timeout:.1f}s）")
-            self._record_failure(error)
+            if request_at is None:
+                error = JevError(f"判定排队超时（等待 {self._clock() - started_at:.2f}s）")
+            else:
+                error = JevError(
+                    f"判定请求超时（排队 {request_at - started_at:.2f}s，"
+                    f"请求 {self._clock() - request_at:.2f}s）"
+                )
+                self._record_failure(error)
             raise error from exc
         except Exception as exc:  # noqa: BLE001 - 统一收口，绝不冒泡
             error = JevError(f"判定失败: {type(exc).__name__}: {exc}")
-            self._record_failure(error)
+            if request_at is not None:
+                self._record_failure(error)
             raise error from exc
 
         self._record_success()

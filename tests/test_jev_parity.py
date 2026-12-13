@@ -1384,3 +1384,65 @@ def test_state_does_not_smuggle_instructions() -> None:
         "recent_messages",
         "recent_bot_messages",
     }
+
+
+
+def test_jev_queue_uses_deadline_without_tripping_breaker() -> None:
+    async def scenario():
+        client = JevClient(JevConfig(
+            channel="official", api_key="k", timeout_seconds=1,
+            max_concurrency=1, breaker_failures=1,
+        ))
+        calls = []
+
+        async def fake_post(_payload, timeout):
+            calls.append(timeout)
+            return {"answers": {"should_reply": {"noul": 1.0}}}
+
+        client._post = fake_post
+        async with client._semaphore:
+            with pytest.raises(JevError, match="排队超时"):
+                await asyncio.wait_for(
+                    client.decide(
+                        state="test", questions=QUESTIONS, deadline=client._clock() + 0.03
+                    ),
+                    timeout=0.3,
+                )
+        assert calls == []
+        assert not client.breaker_open
+        await client.decide(state="test", questions=QUESTIONS)
+        assert len(calls) == 1
+
+    run(scenario())
+
+
+def test_jev_http_receives_only_remaining_budget() -> None:
+    async def scenario():
+        client = JevClient(JevConfig(
+            channel="official", api_key="k", timeout_seconds=1, max_concurrency=1
+        ))
+        # Advance the client's monotonic clock while its only slot is occupied.
+        now = 100.0
+        client._clock = lambda: now
+        budgets = []
+
+        async def fake_post(_payload, timeout):
+            budgets.append(timeout)
+            return {"answers": {"should_reply": {"noul": 1.0}}}
+
+        client._post = fake_post
+        clock_read = asyncio.Event()
+
+        def clock():
+            clock_read.set()
+            return now
+
+        client._clock = clock
+        async with client._semaphore:
+            decision = asyncio.create_task(client.decide(state="test", questions=QUESTIONS))
+            await clock_read.wait()
+            now += 0.60
+        await decision
+        assert budgets == [pytest.approx(0.40)]
+
+    run(scenario())

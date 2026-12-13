@@ -587,10 +587,10 @@ def test_second_message_joins_window_instead_of_interrupting(loaded) -> None:
 
         first = FakeEvent("第一句话")
         first_task = asyncio.create_task(plugin.on_waiting_llm(first))
-        await asyncio.sleep(0.02)  # 让 first 进入等待并登记 in_flight
+        await asyncio.sleep(0.02)  # 让 first 进入等待
 
-        # first 应当已被登记为「在跑的那条」。
-        assert plugin.state.in_flight.get(first.unified_msg_origin) is first
+        # 等待合并和正在生成是两个状态。
+        assert first.unified_msg_origin not in plugin.state.in_flight
 
         second = FakeEvent("第二句话")
         # 第二条在窗口内到达 → 应当并入，而不是打断。
@@ -602,7 +602,8 @@ def test_second_message_joins_window_instead_of_interrupting(loaded) -> None:
         assert first.get_extra("betterchat_stale") is None
         # 两条都进了同一个窗口 → 只有一个拿到本轮。
         winners = [e for e in (first, second) if e.call_llm is False]
-        assert len(winners) == 1, "应当只有一个事件继续走 LLM"
+        assert winners == [second], "应当只有窗口 owner 继续走 LLM"
+        assert plugin.state.in_flight[first.unified_msg_origin] is second
         return True
 
     assert run(scenario()) is True
@@ -1856,3 +1857,37 @@ def test_terminate_wakes_waiting_merges(loaded) -> None:
         return await asyncio.wait_for(task, timeout=2.0)
 
     assert run(scenario()) is not None
+
+
+
+def test_preempt_carries_input_even_if_old_result_hook_runs_first(loaded) -> None:
+    async def scenario():
+        config = FakeConfig(base_config())
+        config["private"] = {
+            "enable": True,
+            "base_quiet_seconds": 0.01,
+            "min_quiet_seconds": 0.01,
+            "max_quiet_seconds": 0.01,
+            "total_seconds": 0.10,
+        }
+        config["interrupt"] = {"enable": True}
+        plugin = _isolated_plugin(loaded, config)
+        first = FakeEvent("第一句")
+        sticker = _Image("sticker.png")
+        first.message_obj.message.append(sticker)
+        await plugin.on_waiting_llm(first)
+
+        next_event = FakeEvent("再补一句")
+        stop_count = len(loaded.stub.registry.stopped)
+        await plugin.on_preempt_private(next_event)
+        first._result = first.plain_result("旧轮的回复")
+        await plugin.on_decorating_result(first)
+        assert first.is_stopped() and first.get_result().chain == []
+        assert first.unified_msg_origin not in plugin.state.in_flight
+
+        await plugin.on_waiting_llm(next_event)
+        assert next_event.message_str == "第一句\n再补一句"
+        assert next_event.message_obj.message.count(sticker) == 1
+        assert len(loaded.stub.registry.stopped) == stop_count + 1
+
+    run(scenario())

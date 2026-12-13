@@ -473,9 +473,11 @@ class MergeWindow:
         return merged, turn.count, list(turn.attachments)
 
     def take_last_settled(
-        self, session_key: str
+        self, session_key: str, *, ticket: int | None = None
     ) -> tuple[str, int, list[object]] | None:
-        """取走并清空「上一轮已结算的内容」。"""
+        """只取走预期轮次的内容；旧事件不能取走较新轮次。"""
+        if ticket is not None and self._settled.get(session_key) != ticket:
+            return None
         return self._last_settled.pop(session_key, None)
 
     def seed(
@@ -483,6 +485,8 @@ class MergeWindow:
         session_key: str,
         parts: Sequence[str],
         attachments: Sequence[object] | None = None,
+        *,
+        count: int | None = None,
     ) -> None:
         """把内容预置进当前窗口（用于打断后继承上一轮）。
 
@@ -501,7 +505,7 @@ class MergeWindow:
         inherited = [c for c in (attachments or ()) if c is not None]
         if inherited:
             turn.attachments[:0] = inherited
-        turn.count += max(1, len(parts))
+        turn.count += count if count is not None else max(1, len(parts))
         turn.latest_at = now
         turn.version += 1
         turn.wake.set()
